@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment files — NEVER commit these (contain secrets)
+.env
+**/.env
+
+# Build output
+dist/
+build/
+**/dist/
+**/build/
+
+# Logs
+*.log
+logs/
+**/logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# VSCode
+.vscode/
+
+# Arduino build cache
+esp32_code/build/
+esp32_code/*.bin
+esp32_code/*.elf
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+band-ml/__pycache__/
+band-ml/*.pkl
+band-ml/*.joblib
+
+# ML trained model (large binary — regenerates on startup)
+band-backend/logic/trained_model.json
