@@ -1,23 +1,22 @@
 /**
- * Centralized Axios instance — all API calls go through here.
- * Base URL is read from Vite env (VITE_API_URL) with a dev fallback.
+ * Centralized Axios instance
+ * Dev:  uses Vite proxy → localhost:5000
+ * Prod: uses VITE_API_URL env var → Render backend URL
  */
 import axios from "axios";
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || "",
-  timeout: 10000,
+  timeout: 15000,
   headers: { "Content-Type": "application/json" },
 });
 
-// Attach JWT token to every request automatically
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem("band_token");
   if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
 
-// Handle 401 globally — clear session and reload to login
 api.interceptors.response.use(
   (res) => res,
   (err) => {

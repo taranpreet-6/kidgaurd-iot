@@ -5,9 +5,10 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 5173,
-    host: true,          // exposes on 0.0.0.0 so phone can reach it
+    host: true,
     proxy: {
-      "/api": { target: "http://localhost:5000", changeOrigin: true },
+      // Dev only — in production VITE_API_URL points to Render backend
+      "/api":  { target: "http://localhost:5000", changeOrigin: true },
       "/data": { target: "http://localhost:5000", changeOrigin: true },
     },
   },

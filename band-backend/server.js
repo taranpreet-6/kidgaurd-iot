@@ -88,11 +88,16 @@ app.post("/data", async (req, res, next) => {
   }
   try {
     const d = req.body;
+    // accelZ sanity: ESP32 sends m/s² (~9.8 at rest). Accept both g-units and m/s².
+    const accelZ_raw = d.accelZ ?? d.az ?? 9.8;
+    // If value looks like g-units (< 3.0 absolute), convert to m/s²
+    const accelZ = Math.abs(accelZ_raw) < 3.0 ? accelZ_raw * 9.80665 : accelZ_raw;
+
     await new SensorData({
       deviceId:  d.deviceId  || d.device_id || "band001",
       accelX:    d.accelX    ?? d.ax  ?? 0,
       accelY:    d.accelY    ?? d.ay  ?? 0,
-      accelZ:    d.accelZ    ?? d.az  ?? 9.8,
+      accelZ,
       gyroX:     d.gyroX     ?? d.gx  ?? 0,
       gyroY:     d.gyroY     ?? d.gy  ?? 0,
       gyroZ:     d.gyroZ     ?? d.gz  ?? 0,
@@ -260,16 +265,19 @@ async function start() {
   server.keepAliveTimeout = 65000;
   server.headersTimeout   = 66000;
 
-  // ML auto-retrain every hour (only when DB is live)
-  if (isConnected()) {
-    const { retrainWithRealData } = require("./logic/mlModel");
-    setInterval(() => retrainWithRealData(SensorData), 60 * 60 * 1000);
-    logger.info("ML auto-retrain scheduled every 1 hour");
-  } else {
-    // DB not connected at startup — keep polling in background
-    // Server will auto-recover when Atlas IP is whitelisted or network is restored
+  // ML auto-retrain every hour
+  const { retrainWithRealData } = require("./logic/mlModel");
+  setInterval(() => {
+    if (isConnected()) retrainWithRealData(SensorData);
+  }, 60 * 60 * 1000);
+  logger.info("ML auto-retrain scheduled every 1 hour");
+
+  // Background DB reconnect poll if not connected at startup
+  if (!isConnected()) {
     startBackgroundPoll();
   }
+
+  logger.info("ESP32 data mode → ESP32 POSTs to /data every 1s");
 
   // ── Graceful shutdown ───────────────────────────────────
   const shutdown = async (signal) => {

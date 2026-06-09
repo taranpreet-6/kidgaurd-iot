@@ -1,17 +1,11 @@
 ﻿/*
- * KidGuard Band v9.0 — CLEAN FROM SCRATCH
- * WiFi: Taranpreet / taran123
- * HOST: 172.20.10.2 (laptop IP on iPhone hotspot)
- *
- * Sequence:
- *   Boot splash → Connect WiFi → QR code (30s)
- *   → Slide 1: Vitals (HR + SpO2)
- *   → Slide 2: Health & Sleep
- *   → Slide 3: AI Tip
- *   → repeat slides every 5s
+ * KidGuard Band v10.1 — Fixed real-time AI display
+ * REQUIRED LIBRARIES:
+ *   ArduinoJson, U8g2, MPU6050 (Electronic Cats), SparkFun MAX3010x
  */
 
 #include <WiFi.h>
+#include <WebServer.h>
 #include <esp_system.h>
 #include <soc/soc.h>
 #include <soc/rtc_cntl_reg.h>
@@ -24,490 +18,390 @@
 #include "heartRate.h"
 #include "qrcode.h"
 
-// ─── CONFIG ──────────────────────────────────────────────
-const char* SSID         = "Taranpreet";
-const char* PASS         = "taran123";
-const char* HOST         = "172.20.10.2";
-const int   PORT_BACK    = 5000;
-const int   PORT_FRONT   = 5173;
-// ─────────────────────────────────────────────────────────
+// ═══ CONFIG — change only these 3 lines ════════════════════
+const char* SSID      = "taran";
+const char* PASS      = "taran123";
+const char* HOST      = "172.20.10.2";  // your laptop IP
+// ═══════════════════════════════════════════════════════════
 
+const int PORT_BACK  = 5000;
+const int PORT_FRONT = 5173;
+
+WebServer server(80);
 #define SDA_PIN 21
 #define SCL_PIN 22
 
-// URLs built in setup()
-char urlData[80];       // POST sensor data
-char urlAnalytics[160]; // GET analytics
-char urlFrontend[40];   // shown in QR
+char urlData[80];
+char urlSummary[100];
+char urlFrontend[50];
 
-// OLED SH1106 128x64
-// U8G2_R0 = normal, U8G2_R2 = 180 flip — try R0 first
 U8G2_SH1106_128X64_NONAME_F_HW_I2C u8(U8G2_R0, U8X8_PIN_NONE);
-
-// Sensors
 MPU6050  mpu;
 MAX30105 max30;
 
-// Flags
-bool oledOK = false;
-bool mpuOK  = false;
-bool maxOK  = false;
-bool wifiOK = false;
+bool oledOK=false, mpuOK=false, maxOK=false, wifiOK=false;
 
-// Motion
-float aX=0, aY=0, aZ=9.8;
-float gX=0, gY=0, gZ=0;
+float aX=0,aY=0,aZ=9.8,gX=0,gY=0,gZ=0;
 
-// Heart rate
-byte  hrBuf[4] = {0};
-byte  hrIdx    = 0;
-long  lastBeat = 0;
-int   HR       = 0;
-int   SpO2     = 0;
-bool  finger   = false;
+const byte RATE_SIZE=4;
+byte  hrBuf[RATE_SIZE]={0};
+byte  hrIdx=0;
+long  lastBeat=0;
+int   HR=0,SpO2=0;
+bool  finger=false;
+long  lastIR=0,lastRed=0;
 
-// AI values from backend
-int   aiHealth    = 50;
-int   aiProb      = 0;
-int   aiScreenMin = 0;
-float aiSleep     = 0.0;
-char  aiStatus[8] = "---";
-char  aiSleepSt[8]= "NO";
-char  aiTip[80]   = "Stay healthy!";
+int   aiHealth=50,aiProb=0,aiScreenMin=0;
+float aiSleep=0.0f;
+char  aiStatus[9]="WAIT";
+char  aiSleepSt[8]="NO";
+char  aiTip[80]="Connecting...";
+bool  aiReceived=false;
 
-// Timers
-unsigned long tSend  = 0;
-unsigned long tAI    = 0;
-unsigned long tOled  = 0;
-unsigned long tSlide = 0;
-int  sends   = 0;
-byte slide   = 0;   // 0=vitals 1=health 2=screentime 3=tip
+int sends=0,fails=0;
+unsigned long tSend=0,tAI=0,tOled=0,tSlide=0;
+byte slide=0;
 
-// ─────────────────────────────────────────────────────────
-// Draw boot splash
-// ─────────────────────────────────────────────────────────
-void splash(const char* msg1, const char* msg2 = "") {
-  if (!oledOK) return;
+void splash(const char* a,const char* b=""){
+  if(!oledOK)return;
   u8.clearBuffer();
-  u8.setFont(u8g2_font_logisoso16_tr);
-  u8.drawStr(10, 20, "KidGuard");
-  u8.setFont(u8g2_font_7x13B_tr);
-  u8.drawStr(0, 40, msg1);
-  u8.setFont(u8g2_font_6x10_tr);
-  u8.drawStr(0, 56, msg2);
+  u8.setFont(u8g2_font_logisoso16_tr); u8.drawStr(10,20,"KidGuard");
+  u8.setFont(u8g2_font_7x13B_tr);     u8.drawStr(0,40,a);
+  u8.setFont(u8g2_font_6x10_tr);      u8.drawStr(0,56,b);
   u8.sendBuffer();
 }
 
-// ─────────────────────────────────────────────────────────
-// SLIDE: QR code
-// ─────────────────────────────────────────────────────────
-void drawQR() {
-  if (!oledOK) return;
+void drawQR(){
+  if(!oledOK)return;
+
+  // Build the URL to encode
+  char qrUrl[50];
+  snprintf(qrUrl, sizeof(qrUrl), "http://%s:%d", HOST, PORT_FRONT);
+
   QRCode qr;
   uint8_t buf[qrcode_getBufferSize(3)];
-  qrcode_initText(&qr, buf, 3, ECC_LOW, urlFrontend);
+  qrcode_initText(&qr, buf, 3, ECC_LOW, qrUrl);
 
   u8.clearBuffer();
 
-  // Label top
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(0, 8, "Scan to open dashboard:");
-
-  // QR — 2x2px per module starting at y=11
-  for (uint8_t y = 0; y < qr.size; y++)
-    for (uint8_t x = 0; x < qr.size; x++)
-      if (qrcode_getModule(&qr, x, y))
-        u8.drawBox(x*2, 11 + y*2, 2, 2);
-
-  // URL bottom
-  u8.setFont(u8g2_font_4x6_tr);
-  u8.drawStr(0, 63, urlFrontend);
-
-  u8.sendBuffer();
-}
-
-// ─────────────────────────────────────────────────────────
-// SLIDE 1: Vitals — HR + SpO2 + posture
-// ─────────────────────────────────────────────────────────
-void drawVitals() {
-  if (!oledOK) return;
-  u8.clearBuffer();
-
-  // Header
-  u8.setFont(u8g2_font_7x13B_tr);
-  u8.drawStr(0, 12, "KidGuard");
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(84, 12, wifiOK ? "WiFi:OK" : "No WiFi");
-  u8.drawHLine(0, 14, 128);
-
-  // HR — left side
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(0, 26, "Heart Rate");
-  u8.setFont(u8g2_font_logisoso16_tr);
-  if (finger && HR > 0) {
-    char b[8]; snprintf(b, 8, "%d", HR);
-    u8.drawStr(0, 46, b);
-    u8.setFont(u8g2_font_5x7_tr);
-    u8.drawStr(0, 56, "bpm");
-  } else {
-    u8.drawStr(0, 46, "--");
-    u8.setFont(u8g2_font_5x7_tr);
-    u8.drawStr(0, 56, finger ? "reading..." : "no finger");
-  }
-
-  // Divider
-  u8.drawVLine(68, 14, 50);
-
-  // SpO2 — right side
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(72, 26, "SpO2");
-  u8.setFont(u8g2_font_logisoso16_tr);
-  if (finger && SpO2 > 0) {
-    char b[8]; snprintf(b, 8, "%d%%", SpO2);
-    u8.drawStr(72, 46, b);
-  } else {
-    u8.drawStr(72, 46, "--%");
-  }
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(72, 56, "oxygen");
-
-  // Footer
-  u8.drawHLine(0, 57, 128);
-  u8.setFont(u8g2_font_4x6_tr);
-  char foot[24]; snprintf(foot, 24, "sends:%d  az:%.2f", sends, aZ);
-  u8.drawStr(0, 64, foot);
-
-  u8.sendBuffer();
-}
-
-// ─────────────────────────────────────────────────────────
-// SLIDE 2: Health & Sleep
-// ─────────────────────────────────────────────────────────
-void drawHealth() {
-  if (!oledOK) return;
-  u8.clearBuffer();
-
-  u8.setFont(u8g2_font_7x13B_tr);
-  u8.drawStr(0, 12, "Health & Sleep");
-  u8.drawHLine(0, 14, 128);
-
-  // Health score — left
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(0, 26, "Health");
-  u8.setFont(u8g2_font_logisoso16_tr);
-  char hs[8]; snprintf(hs, 8, "%d", aiHealth);
-  u8.drawStr(0, 46, hs);
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(0, 56, "/100");
-  u8.setFont(u8g2_font_4x6_tr);
-  u8.drawStr(0, 64, aiHealth>70?"Healthy":aiHealth>40?"Moderate":"At Risk");
-
-  // Divider
-  u8.drawVLine(68, 14, 50);
-
-  // Sleep — right
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(72, 26, "Sleep");
-  u8.setFont(u8g2_font_logisoso16_tr);
-  char sl[10]; snprintf(sl, 10, "%.1fh", aiSleep);
-  u8.drawStr(72, 46, sl);
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(72, 56, "of 8h");
-  u8.setFont(u8g2_font_4x6_tr);
-  u8.drawStr(72, 64, aiSleepSt);
-
-  u8.sendBuffer();
-}
-
-// ─────────────────────────────────────────────────────────
-// SLIDE 3: Screen Time AI
-// ─────────────────────────────────────────────────────────
-void drawScreenTime() {
-  if (!oledOK) return;
-  u8.clearBuffer();
-
-  u8.setFont(u8g2_font_7x13B_tr);
-  u8.drawStr(0, 12, "Screen Time AI");
-  u8.drawHLine(0, 14, 128);
-
-  // AI Risk — left
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(0, 26, "AI Risk:");
-  u8.setFont(u8g2_font_7x13B_tr);
-  u8.drawStr(0, 42, aiStatus);   // e.g. "HIGH" / "LOW" / "---"
-
-  // Divider
-  u8.drawVLine(68, 14, 50);
-
-  // Probability + screen time — right
-  u8.setFont(u8g2_font_5x7_tr);
-  u8.drawStr(72, 26, "Prob:");
-  char pb[8]; snprintf(pb, 8, "%d%%", aiProb);
-  u8.setFont(u8g2_font_logisoso16_tr);
-  u8.drawStr(72, 44, pb);
-
-  // Footer
-  u8.drawHLine(0, 55, 128);
-  u8.setFont(u8g2_font_4x6_tr);
-  char foot[32]; snprintf(foot, 32, "Today: %d min", aiScreenMin);
-  u8.drawStr(0, 63, foot);
-
-  u8.sendBuffer();
-}
-
-// ─────────────────────────────────────────────────────────
-// SLIDE 4: AI Tip — word wrap
-// ─────────────────────────────────────────────────────────
-void drawTip() {
-  if (!oledOK) return;
-  u8.clearBuffer();
-
-  u8.setFont(u8g2_font_7x13B_tr);
-  u8.drawStr(0, 12, "AI Tip");
-  u8.drawHLine(0, 14, 128);
-
-  // Simple word-wrap into 3 lines of ~21 chars each
-  char t[80]; strncpy(t, aiTip, 79); t[79]=0;
-  char L1[22]={0}, L2[22]={0}, L3[22]={0};
-  int len = strlen(t), li=0, ci=0, ws=0;
-  for (int i=0; i<=len && li<3; i++) {
-    if (t[i]==' ' || t[i]=='\0') {
-      int wl = i-ws;
-      if (ci+wl > 21) { li++; ci=0; if(li>=3) break; }
-      if (ci>0) { if(li==0)L1[ci]=li==1?L2[ci]=li==2?L3[ci]=' ':' ':' '; ci++; }
-      char* dst = li==0?L1:li==1?L2:L3;
-      strncpy(dst+ci, t+ws, wl);
-      ci+=wl; ws=i+1;
-    }
-  }
-
+  // Title
   u8.setFont(u8g2_font_6x10_tr);
-  if (L1[0]) u8.drawStr(0, 28, L1);
-  if (L2[0]) u8.drawStr(0, 40, L2);
-  if (L3[0]) u8.drawStr(0, 52, L3);
+  u8.drawStr(0, 8, "Scan: Dashboard");
 
-  u8.drawHLine(0, 55, 128);
+  // QR code — centered, 2x2 pixels per module
+  int qrPixels = qr.size * 2;          // total pixel width of QR
+  int offsetX  = (128 - qrPixels) / 2; // center horizontally
+  int offsetY  = 11;                   // below title
+
+  for(uint8_t y=0; y<qr.size; y++)
+    for(uint8_t x=0; x<qr.size; x++)
+      if(qrcode_getModule(&qr,x,y))
+        u8.drawBox(offsetX + x*2, offsetY + y*2, 2, 2);
+
+  // URL at bottom — shortened for readability
   u8.setFont(u8g2_font_4x6_tr);
-  u8.drawStr(0, 63, wifiOK ? urlFrontend : "Connect WiFi");
+  u8.drawStr(0, 63, qrUrl);
 
   u8.sendBuffer();
 }
 
-// ─────────────────────────────────────────────────────────
-// Fetch AI data from backend
-// ─────────────────────────────────────────────────────────
-void fetchAI() {
-  if (!wifiOK) return;
-  HTTPClient h;
-  h.begin(urlAnalytics);
-  h.setTimeout(8000);
-  int code = h.GET();
-  if (code == 200) {
-    JsonDocument doc;
-    DeserializationError e = deserializeJson(doc, h.getString());
-    if (!e) {
-      aiHealth    = doc["summary"]["healthScore"]       | 50;
-      aiProb      = doc["summary"]["screenProbability"] | 0;
-      aiScreenMin = doc["summary"]["screenTimeMin"]     | 0;
-      aiSleep     = doc["summary"]["sleepHours"]        | 0.0f;
-      strncpy(aiStatus,  doc["summary"]["screenStatus"] | "---", 7);  aiStatus[7]=0;
-      strncpy(aiSleepSt, doc["summary"]["sleepStatus"]  | "NO",  7);  aiSleepSt[7]=0;
-      if (doc["recommendations"].size() > 0) {
-        strncpy(aiTip, doc["recommendations"][0]["message"] | "Stay healthy!", 79);
-      } else {
-        strncpy(aiTip, "All good! Keep it up.", 79);
-      }
-      aiTip[79] = 0;
-      Serial.printf("[AI] %s %d%% health=%d sleep=%.1fh tip=%s\n",
-                    aiStatus, aiProb, aiHealth, aiSleep, aiTip);
-    }
-  } else {
-    Serial.printf("[AI] HTTP %d\n", code);
-  }
-  h.end();
+void drawVitals(){
+  if(!oledOK)return;
+  u8.clearBuffer();
+  u8.setFont(u8g2_font_7x13B_tr); u8.drawStr(0,12,"KidGuard");
+  u8.setFont(u8g2_font_5x7_tr);
+  u8.drawStr(84,12,wifiOK?"WiFi:OK":"No WiFi");
+  u8.drawHLine(0,14,128);
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(0,26,"Heart Rate");
+  u8.setFont(u8g2_font_logisoso16_tr);
+  if(finger&&HR>0){char b[8];snprintf(b,8,"%d",HR);u8.drawStr(0,46,b);u8.setFont(u8g2_font_5x7_tr);u8.drawStr(0,56,"bpm");}
+  else{u8.drawStr(0,46,"--");u8.setFont(u8g2_font_5x7_tr);u8.drawStr(0,56,finger?"calc...":"no finger");}
+  u8.drawVLine(68,14,50);
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(72,26,"SpO2");
+  u8.setFont(u8g2_font_logisoso16_tr);
+  if(finger&&SpO2>0){char b[8];snprintf(b,8,"%d%%",SpO2);u8.drawStr(72,46,b);}
+  else u8.drawStr(72,46,"--%");
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(72,56,"oxygen");
+  u8.drawHLine(0,57,128);
+  u8.setFont(u8g2_font_4x6_tr);
+  char foot[32];
+  snprintf(foot,32,fails>0?"ok:%d fl:%d az:%.1f":"sends:%d az:%.2f",sends,fails>0?fails:0,aZ);
+  u8.drawStr(0,64,foot);
+  u8.sendBuffer();
 }
 
-// ─────────────────────────────────────────────────────────
-// SETUP
-// ─────────────────────────────────────────────────────────
-void setup() {
-  // Run at 80MHz — reduces current draw, prevents brownout on USB
+void drawHealth(){
+  if(!oledOK)return;
+  u8.clearBuffer();
+  u8.setFont(u8g2_font_7x13B_tr); u8.drawStr(0,12,"Health & Sleep");
+  u8.drawHLine(0,14,128);
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(0,26,"Health");
+  u8.setFont(u8g2_font_logisoso16_tr);
+  char hs[8];snprintf(hs,8,"%d",aiHealth);u8.drawStr(0,46,hs);
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(0,56,"/100");
+  u8.setFont(u8g2_font_4x6_tr);
+  u8.drawStr(0,64,aiHealth>70?"Healthy":aiHealth>40?"Moderate":"At Risk");
+  u8.drawVLine(68,14,50);
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(72,26,"Sleep");
+  u8.setFont(u8g2_font_logisoso16_tr);
+  char sl[10];snprintf(sl,10,"%.1fh",aiSleep);u8.drawStr(72,46,sl);
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(72,56,"of 8h");
+  u8.setFont(u8g2_font_4x6_tr); u8.drawStr(72,64,aiSleepSt);
+  u8.sendBuffer();
+}
+
+void drawScreenTime(){
+  if(!oledOK)return;
+  u8.clearBuffer();
+  u8.setFont(u8g2_font_7x13B_tr); u8.drawStr(0,12,"Screen Time AI");
+  u8.drawHLine(0,14,128);
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(0,26,"AI Risk:");
+  u8.setFont(u8g2_font_7x13B_tr); u8.drawStr(0,42,aiStatus);
+  u8.drawVLine(68,14,50);
+  u8.setFont(u8g2_font_5x7_tr); u8.drawStr(72,26,"Prob:");
+  u8.setFont(u8g2_font_logisoso16_tr);
+  if(aiReceived){char pb[8];snprintf(pb,8,"%d%%",aiProb);u8.drawStr(72,44,pb);}
+  else{u8.drawStr(72,44,"--");u8.setFont(u8g2_font_5x7_tr);u8.drawStr(72,55,"loading");}
+  u8.drawHLine(0,55,128);
+  u8.setFont(u8g2_font_4x6_tr);
+  if(aiReceived){char f[32];snprintf(f,32,"Today: %d min",aiScreenMin);u8.drawStr(0,63,f);}
+  else{char f[32];snprintf(f,32,"ok:%d fail:%d",sends,fails);u8.drawStr(0,63,f);}
+  u8.sendBuffer();
+}
+
+void drawTip(){
+  if(!oledOK)return;
+  u8.clearBuffer();
+  u8.setFont(u8g2_font_7x13B_tr); u8.drawStr(0,12,"AI Tip");
+  u8.drawHLine(0,14,128);
+  char t[80];strncpy(t,aiTip,79);t[79]=0;
+  char L1[22]={0},L2[22]={0},L3[22]={0};
+  int len=strlen(t),li=0,ci=0,ws=0;
+  for(int i=0;i<=len&&li<3;i++){
+    if(t[i]==' '||t[i]=='\0'){
+      int wl=i-ws;
+      if(ci+wl>21){li++;ci=0;if(li>=3)break;}
+      if(ci>0){(li==0?L1:li==1?L2:L3)[ci++]=' ';}
+      strncpy((li==0?L1:li==1?L2:L3)+ci,t+ws,wl);
+      ci+=wl;ws=i+1;
+    }
+  }
+  u8.setFont(u8g2_font_6x10_tr);
+  if(L1[0])u8.drawStr(0,28,L1);
+  if(L2[0])u8.drawStr(0,40,L2);
+  if(L3[0])u8.drawStr(0,52,L3);
+  u8.drawHLine(0,55,128);
+  u8.setFont(u8g2_font_4x6_tr);
+  u8.drawStr(0,63,wifiOK?urlFrontend:"No WiFi");
+  u8.sendBuffer();
+}
+
+void handleData(){
+  StaticJsonDocument<256> doc;
+  doc["deviceId"]="band001";
+  doc["accelX"]=aX;doc["accelY"]=aY;doc["accelZ"]=aZ;
+  doc["gyroX"]=gX;doc["gyroY"]=gY;doc["gyroZ"]=gZ;
+  doc["heartRate"]=HR;doc["spO2"]=SpO2;
+  doc["ir"]=lastIR;doc["finger"]=finger;
+  String out;serializeJson(doc,out);
+  server.sendHeader("Access-Control-Allow-Origin","*");
+  server.send(200,"application/json",out);
+}
+
+void postData(){
+  StaticJsonDocument<256> doc;
+  doc["deviceId"]="band001";
+  doc["accelX"]=aX;doc["accelY"]=aY;doc["accelZ"]=aZ;
+  doc["gyroX"]=gX;doc["gyroY"]=gY;doc["gyroZ"]=gZ;
+  if(HR>0)doc["heartRate"]=HR; else doc["heartRate"]=nullptr;
+  if(SpO2>0)doc["spO2"]=SpO2; else doc["spO2"]=nullptr;
+  String body;serializeJson(doc,body);
+  HTTPClient h;
+  h.begin(urlData);
+  h.addHeader("Content-Type","application/json");
+  h.setTimeout(5000);
+  int code=h.POST(body);
+  h.end();
+  sends++;
+  if(code==200||code==201)
+    Serial.printf("%6lu HR=%-3d SpO2=%d%% aZ=%.2f #%d\n",millis()/1000,HR,SpO2,aZ,sends);
+  else{fails++;Serial.printf("%6lu POST ERR %d fail#%d\n",millis()/1000,code,fails);}
+}
+
+void fetchAI(){
+  if(!wifiOK){Serial.println("[AI] skip no WiFi");return;}
+  Serial.printf("[AI] GET %s\n",urlSummary);
+  HTTPClient h;
+  h.begin(urlSummary);
+  h.setTimeout(8000);
+  int code=h.GET();
+  Serial.printf("[AI] HTTP %d\n",code);
+  if(code!=200){h.end();return;}
+  String raw=h.getString();
+  h.end();
+  Serial.printf("[AI] %s\n",raw.c_str());
+  StaticJsonDocument<512> doc;
+  if(deserializeJson(doc,raw)){Serial.println("[AI] parse err");return;}
+  const char* sc=doc["sc"]|"WAIT";
+  int pr=doc["pr"]|0;
+  int hs=doc["hs"]|50;
+  float sl=doc["sl"]|0.0f;
+  const char* ss=doc["ss"]|"NO";
+  int sm=doc["sm"]|0;
+  const char* tip=doc["tip"]|"Stay healthy!";
+  bool isReal=(strcmp(sc,"UNKNOWN")!=0&&strcmp(sc,"WAIT")!=0)||pr>0;
+  if(isReal){
+    aiProb=pr;aiHealth=hs;aiSleep=sl;aiScreenMin=sm;
+    strncpy(aiStatus,sc,8);aiStatus[8]='\0';
+    strncpy(aiSleepSt,ss,7);aiSleepSt[7]='\0';
+    strncpy(aiTip,tip,79);aiTip[79]='\0';
+    aiReceived=true;
+    Serial.printf("[AI] OK status=%s prob=%d%%\n",aiStatus,aiProb);
+  } else {
+    strncpy(aiStatus,"WAIT",8);aiStatus[8]='\0';
+    Serial.printf("[AI] no data yet sc=%s pr=%d\n",sc,pr);
+  }
+}
+
+void setup(){
   setCpuFrequencyMhz(80);
-
-  // Disable brownout detector so USB power fluctuations don't reset the board
-  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
-
+  WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG,0);
   Serial.begin(115200);
-  delay(400);
-  Serial.println("\n=== KidGuard v9.0 ===");
+  delay(500);
+  Serial.println("\n========= KidGuard v10.1 =========");
 
-  // Build URLs
-  snprintf(urlData,      sizeof(urlData),      "http://%s:%d/data", HOST, PORT_BACK);
-  snprintf(urlAnalytics, sizeof(urlAnalytics),  "http://%s:%d/api/sensor/analytics/band001?childName=Child", HOST, PORT_BACK);
-  snprintf(urlFrontend,  sizeof(urlFrontend),   "http://%s:%d", HOST, PORT_FRONT);
-  Serial.println(urlData);
-  Serial.println(urlFrontend);
+  snprintf(urlData,sizeof(urlData),"http://%s:%d/data",HOST,PORT_BACK);
+  snprintf(urlSummary,sizeof(urlSummary),"http://%s:%d/api/sensor/band-summary/band001",HOST,PORT_BACK);
+  snprintf(urlFrontend,sizeof(urlFrontend),"http://%s:%d",HOST,PORT_FRONT);
+  Serial.printf("POST → %s\n",urlData);
+  Serial.printf("AI   → %s\n",urlSummary);
 
-  // I2C
-  Wire.begin(SDA_PIN, SCL_PIN);
-  Wire.setClock(400000);
-  delay(200);
+  Wire.begin(SDA_PIN,SCL_PIN);Wire.setClock(400000);delay(100);
 
-  // OLED
-  Serial.print("OLED... ");
-  if (u8.begin()) {
-    u8.setContrast(255);
-    oledOK = true;
-    Serial.println("OK");
-  } else {
-    Serial.println("FAIL");
-  }
-  splash("Starting...", "v9.0");
-  delay(1000);
+  Serial.print("[OLED] ");
+  oledOK=u8.begin();Serial.println(oledOK?"OK":"FAIL");
+  if(oledOK){u8.setContrast(200);splash("Starting...","v10.1");}
+  delay(600);
 
-  // MPU6050
-  Serial.print("MPU6050... ");
+  Serial.print("[MPU6050] ");
   mpu.initialize();
-  if (mpu.testConnection()) {
-    mpuOK = true;
-    Serial.println("OK");
-  } else {
-    MPU6050 m2(0x69); m2.initialize();
-    if (m2.testConnection()) { mpu=m2; mpuOK=true; Serial.println("OK @0x69"); }
-    else Serial.println("FAIL");
-  }
+  if(mpu.testConnection()){mpuOK=true;Serial.println("OK @0x68");}
+  else{MPU6050 m2(0x69);m2.initialize();if(m2.testConnection()){mpu=m2;mpuOK=true;Serial.println("OK @0x69");}else Serial.println("FAIL");}
 
-  // MAX30102
-  Serial.print("MAX30102... ");
-  if (max30.begin(Wire, I2C_SPEED_FAST)) {
-    max30.setup(60, 4, 2, 400, 411, 4096);
-    max30.setPulseAmplitudeRed(0x1F);
-    max30.setPulseAmplitudeIR(0x1F);
-    max30.setPulseAmplitudeGreen(0);
-    maxOK = true;
-    Serial.println("OK");
-  } else {
-    Serial.println("FAIL");
-  }
+  Serial.print("[MAX30102] ");
+  if(max30.begin(Wire,I2C_SPEED_FAST)){
+    max30.setup(60,4,2,400,411,4096);
+    max30.setPulseAmplitudeRed(0x3F);max30.setPulseAmplitudeIR(0x3F);max30.setPulseAmplitudeGreen(0);
+    maxOK=true;Serial.println("OK");
+  }else Serial.println("FAIL");
 
-  // WiFi — lower power to prevent brownout on USB power
-  splash("WiFi...", SSID);
+  // ── WiFi — DHCP only, no static IP ──────────────────────
+  if(oledOK)splash("WiFi...",SSID);
+  WiFi.disconnect(true);
+  delay(500);
   WiFi.mode(WIFI_STA);
-  delay(500);                              // settle before radio on
-  WiFi.setTxPower(WIFI_POWER_MINUS_1dBm); // absolute minimum TX power
-  WiFi.begin(SSID, PASS);
-  Serial.printf("Connecting to %s ", SSID);
-  int t = 0;
-  while (WiFi.status() != WL_CONNECTED && t < 30) {
-    delay(500); Serial.print("."); t++;
-    yield();  // feed watchdog
-  }
+  WiFi.setAutoReconnect(true);
+  WiFi.persistent(false);
+  WiFi.setTxPower(WIFI_POWER_11dBm);
+  WiFi.begin(SSID,PASS);
+
+  Serial.printf("[WiFi] connecting to '%s' ",SSID);
+  for(int t=0;WiFi.status()!=WL_CONNECTED&&t<40;t++){delay(500);Serial.print(".");}
   Serial.println();
-  if (WiFi.status() == WL_CONNECTED) {
-    wifiOK = true;
-    Serial.printf("WiFi OK: %s\n", WiFi.localIP().toString().c_str());
-    char ip[32]; snprintf(ip, 32, "%s", WiFi.localIP().toString().c_str());
-    splash("WiFi OK!", ip);
-    delay(1500);
+
+  if(WiFi.status()==WL_CONNECTED){
+    wifiOK=true;
+    Serial.printf("[WiFi] OK  IP=%s\n",WiFi.localIP().toString().c_str());
+    if(oledOK){char ip[20];WiFi.localIP().toString().toCharArray(ip,20);splash("WiFi OK!",ip);}
+    delay(800);
+    server.on("/data",HTTP_GET,handleData);
+    server.begin();
+
+    // Send 3 readings first so backend has data for AI
+    Serial.println("[INIT] seeding 3 readings...");
+    for(int i=0;i<3;i++){postData();delay(1100);}
     fetchAI();
-  } else {
-    Serial.println("WiFi FAILED");
-    splash("WiFi FAILED", "Check hotspot ON");
+    tAI   = millis();
+    tSend = millis();
+    slide = 0;          // start on QR slide
+    tSlide= millis();   // reset slide timerelse{
+    Serial.println("[WiFi] FAILED — turn on hotspot 'taran'");
+    if(oledOK)splash("WiFi FAILED","turn on hotspot");
     delay(2000);
   }
 
-  Serial.printf("OLED:%s MPU:%s MAX:%s WiFi:%s\n",
-    oledOK?"OK":"X", mpuOK?"OK":"X", maxOK?"OK":"X", wifiOK?"OK":"X");
-  Serial.println("time   HR  SpO2  aZ    gX    sends");
+  Serial.printf("[OK] OLED:%s MPU:%s MAX:%s WiFi:%s AI:%s\n",
+    oledOK?"Y":"N",mpuOK?"Y":"N",maxOK?"Y":"N",wifiOK?"Y":"N",aiReceived?"YES":"NO");
 }
 
-// ─────────────────────────────────────────────────────────
-// LOOP
-// ─────────────────────────────────────────────────────────
-void loop() {
-  unsigned long now = millis();
+void loop(){
+  unsigned long now=millis();
+  if(wifiOK)server.handleClient();
 
-  // ── WiFi watchdog ─────────────────────────────────────
-  static unsigned long tRecon = 0;
-  if (!wifiOK && now - tRecon > 15000) {
-    tRecon = now;
-    WiFi.disconnect(); delay(100);
-    WiFi.begin(SSID, PASS); delay(6000);
-    wifiOK = (WiFi.status() == WL_CONNECTED);
-    if (wifiOK) Serial.printf("WiFi back: %s\n", WiFi.localIP().toString().c_str());
+  static unsigned long tRecon=0;
+  if(WiFi.status()!=WL_CONNECTED){
+    wifiOK=false;
+    if(now-tRecon>10000){
+      tRecon=now;
+      WiFi.disconnect();delay(500);
+      WiFi.begin(SSID,PASS);delay(8000);
+      if(WiFi.status()==WL_CONNECTED){
+        wifiOK=true;
+        server.on("/data",HTTP_GET,handleData);
+        server.begin();
+        Serial.printf("[WiFi] back IP=%s\n",WiFi.localIP().toString().c_str());
+      }
+    }
   }
 
-  // ── MPU6050 ───────────────────────────────────────────
-  if (mpuOK) {
+  if(mpuOK){
     int16_t ax,ay,az,gx,gy,gz;
     mpu.getMotion6(&ax,&ay,&az,&gx,&gy,&gz);
-    aX=ax/16384.0f; aY=ay/16384.0f; aZ=az/16384.0f;
-    gX=gx/131.0f;   gY=gy/131.0f;   gZ=gz/131.0f;
+    aX=(ax/16384.0f)*9.80665f;aY=(ay/16384.0f)*9.80665f;aZ=(az/16384.0f)*9.80665f;
+    gX=gx/131.0f;gY=gy/131.0f;gZ=gz/131.0f;
   }
 
-  // ── MAX30102 ──────────────────────────────────────────
-  if (maxOK) {
-    long ir  = max30.getIR();
-    long red = max30.getRed();
-    finger = (ir > 50000);
-    if (!finger) { HR=0; SpO2=0; }
-    else {
-      if (checkForBeat(ir)) {
-        long d = millis()-lastBeat; lastBeat=millis();
-        float bpm = 60000.0f/d;
-        if (bpm>30 && bpm<200) {
-          hrBuf[hrIdx++]=(byte)bpm; hrIdx%=4;
-          HR=0; for(int i=0;i<4;i++) HR+=hrBuf[i]; HR/=4;
-        }
+  if(maxOK){
+    while(max30.available()){lastIR=max30.getFIFOIR();lastRed=max30.getFIFORed();max30.nextSample();}
+    finger=(lastIR>50000);
+    if(!finger){HR=0;SpO2=0;}
+    else{
+      if(checkForBeat(lastIR)){
+        long d=millis()-lastBeat;lastBeat=millis();
+        float bpm=60000.0f/d;
+        if(bpm>30&&bpm<220){hrBuf[hrIdx%RATE_SIZE]=(byte)bpm;hrIdx++;long s=0;for(byte i=0;i<RATE_SIZE;i++)s+=hrBuf[i];HR=s/RATE_SIZE;}
       }
-      if (red>10000 && ir>10000) {
-        float r=(float)red/(float)ir;
-        SpO2=constrain((int)(110.0f-25.0f*r),90,100);
-      }
+      if(lastRed>10000&&lastIR>10000){float r=(float)lastRed/(float)lastIR;SpO2=constrain((int)(110.0f-25.0f*r),88,100);}
     }
   }
 
-  // ── Send data every 1s ────────────────────────────────
-  if (wifiOK && now-tSend>=1000) {
-    tSend=now;
-    HTTPClient h;
-    h.begin(urlData);
-    h.addHeader("Content-Type","application/json");
-    h.setTimeout(3000);
-    JsonDocument doc;
-    doc["deviceId"] ="band001";
-    doc["accelX"]   =aX; doc["accelY"]=aY; doc["accelZ"]=aZ;
-    doc["gyroX"]    =gX; doc["gyroY"] =gY; doc["gyroZ"] =gZ;
-    doc["heartRate"]=HR; doc["spO2"]  =SpO2;
-    String body; serializeJson(doc,body);
-    int code=h.POST(body); h.end(); sends++;
-    if (code==200||code==201)
-      Serial.printf("%5lu  %3d  %3d%%  %.2f  %.2f  #%d\n",
-                    now/1000,HR,SpO2,aZ,gX,sends);
-    else
-      Serial.printf("%5lu  HTTP err %d\n", now/1000, code);
+  if(wifiOK&&now-tSend>=1000){tSend=now;postData();}
+
+  {
+    unsigned long iv=aiReceived?30000UL:5000UL;
+    if(now-tAI>=iv){tAI=now;fetchAI();}
   }
 
-  // ── Fetch AI every 30s ────────────────────────────────
-  if (now-tAI>=30000) { tAI=now; fetchAI(); }
-
-  // ── OLED refresh every 400ms ──────────────────────────
-  if (now-tOled>=400) {
+  if(now-tOled>=300){
     tOled=now;
-    if (now < 30000UL) {
-      // First 30s: QR code
+    // First 8s after boot: show QR immediately
+    if(now < 8000UL){
       drawQR();
     } else {
-      // Cycle slides every 5s
-      if (now-tSlide>=5000) { tSlide=now; slide=(slide+1)%4; }
-      switch(slide) {
-        case 0: drawVitals();     break;
-        case 1: drawHealth();     break;
-        case 2: drawScreenTime(); break;
-        case 3: drawTip();        break;
+      // Cycle: QR(6s) → Vitals(4s) → Health(4s) → ScreenTime(4s) → Tip(4s)
+      static unsigned long slideDurations[] = {6000, 4000, 4000, 4000, 4000};
+      if(now - tSlide >= slideDurations[slide]){
+        tSlide = now;
+        slide = (slide + 1) % 5;
+      }
+      switch(slide){
+        case 0: drawQR();         break;
+        case 1: drawVitals();     break;
+        case 2: drawHealth();     break;
+        case 3: drawScreenTime(); break;
+        case 4: drawTip();        break;
       }
     }
   }
-
   delay(5);
 }
